@@ -87,7 +87,10 @@ describe('the repository', () => {
     const [major, minor] = pkg.devDependencies['@ai-ecoverse/slicc-shared-web']
       .split('.')
       .map(Number);
-    assert.ok(major === 2 && minor >= 12, 'windows-test needs slicc-shared-web 2.12.0 or later');
+    assert.ok(
+      major > 2 || (major === 2 && minor >= 12),
+      'windows-test needs slicc-shared-web 2.12.0 or later'
+    );
   });
 
   it('installs only scman on a host, and man, apropos, whatis and scman in SLICC', () => {
