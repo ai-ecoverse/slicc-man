@@ -14,10 +14,16 @@ function walk(dir, out = []) {
   return out;
 }
 
-export function packed() {
-  const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8' });
+export function packed(env = process.env) {
+  const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], {
+    cwd: root,
+    encoding: 'utf8',
+    env,
+  });
   if (pack.status !== 0) throw new Error(pack.stderr);
-  return JSON.parse(pack.stdout)[0].files.map((file) => file.path);
+  const report = JSON.parse(pack.stdout);
+  const [entry] = Array.isArray(report) ? report : Object.values(report);
+  return entry.files.map((file) => file.path);
 }
 
 async function install(kernel, name, dir, files) {

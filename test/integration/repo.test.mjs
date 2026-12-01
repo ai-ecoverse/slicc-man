@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { packed } from './kernel.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const read = (path) => readFileSync(join(root, path), 'utf8');
@@ -100,11 +110,7 @@ describe('the repository', () => {
   });
 
   it('packs the license, the README, package.json and every command, and no tests', () => {
-    const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8' });
-    assert.equal(pack.status, 0, pack.stderr);
-    const files = JSON.parse(pack.stdout)[0]
-      .files.map((file) => file.path)
-      .sort();
+    const files = packed().sort();
     const expected = [
       'LICENSE',
       'README.md',
@@ -125,13 +131,32 @@ describe('the repository', () => {
     }
   });
 
+  it('reads npm pack --json as the array of npm 11 and as the object by package name of npm 12', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const files = [{ path: 'LICENSE' }, { path: 'dist/slicc.mjs' }];
+    const shapes = [[{ name: pkg.name, files }], { [pkg.name]: { name: pkg.name, files } }];
+    for (const shape of shapes) {
+      const dir = mkdtempSync(join(tmpdir(), 'slicc-man-npm-'));
+      try {
+        writeFileSync(join(dir, 'pack.json'), JSON.stringify(shape));
+        writeFileSync(join(dir, 'npm'), `#!/bin/sh\nexec cat '${join(dir, 'pack.json')}'\n`);
+        chmodSync(join(dir, 'npm'), 0o755);
+        assert.deepEqual(packed({ ...process.env, PATH: `${dir}:/usr/bin:/bin` }), [
+          'LICENSE',
+          'dist/slicc.mjs',
+        ]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('builds dist/slicc.mjs at pack time from the current sources, and keeps it out of git', async () => {
     assert.equal(pkg.scripts.prepack, 'node scripts/bundle.mjs');
     assert.ok(read('.gitignore').split('\n').includes('dist/'));
     assert.ok(!tracked.some((path) => path.startsWith('dist/')));
-    const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8' });
-    assert.equal(pack.status, 0, pack.stderr);
-    assert.ok(JSON.parse(pack.stdout)[0].files.some((file) => file.path === 'dist/slicc.mjs'));
+    assert.ok(packed().includes('dist/slicc.mjs'));
     const { bundle } = await import('../../scripts/bundle.mjs');
     assert.equal(read('dist/slicc.mjs'), await bundle());
     assert.match(pkg.engines['slicc-kernel'], /^>=\d+\.\d+\.\d+$/);
