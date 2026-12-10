@@ -19,6 +19,8 @@ function reset() {
   state.mode = 'ok';
   state.cacheControl = 'max-age=14400';
   state.log = [];
+  state.search = undefined;
+  state.headers = [];
   state.pages = {
     tree: fixtures['tree.md'],
     man: fixtures['man.md'],
@@ -32,11 +34,27 @@ before(async () => {
   reset();
   server = createServer((request, response) => {
     state.log.push({ path: request.url, since: request.headers['if-modified-since'] });
+    if (request.url.startsWith('/.well-known/search?'))
+      state.headers.push(Object.keys(request.headers));
     if (state.mode === 'down') {
       request.socket.destroy();
       return;
     }
     const head = { 'last-modified': MODIFIED, 'cache-control': state.cacheControl };
+    if (request.url.startsWith('/.well-known/search?')) {
+      const query = new URL(request.url, 'http://localhost').searchParams.get('q');
+      const answer = state.search?.(query) ?? { status: 404, body: 'not found' };
+      if (answer.drop) {
+        request.socket.destroy();
+        return;
+      }
+      response.writeHead(answer.status ?? 200, {
+        'content-type': 'text/markdown',
+        'last-modified': MODIFIED,
+      });
+      response.end(answer.body);
+      return;
+    }
     if (request.url === '/sitemap.xml') {
       const locs = state.sitemap.map(
         (path) => `<url><loc>https://elsewhere.example${path}</loc></url>`
@@ -121,6 +139,25 @@ async function terminal(argv, env = {}) {
   return { status, output: Buffer.concat(chunks).toString() };
 }
 
+const safe = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'accept',
+  'accept-language',
+  'accept-encoding',
+  'content-language',
+  'user-agent',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'sec-fetch-dest',
+]);
+const simple = () => {
+  assert.ok(state.headers.length > 0);
+  for (const names of state.headers) {
+    for (const name of names) assert.ok(safe.has(name), `search request header ${name}`);
+  }
+};
 const requests = () => state.log.map((entry) => entry.path);
 const read = async (path) => new TextDecoder().decode(await kernel.readFile(path));
 
@@ -212,6 +249,161 @@ describe('in SLICC', () => {
       missing.stderr,
       new RegExp(`^man: ${url.replace(/\./g, '\\.')}/man/ls\\.md: .+\\n$`)
     );
+  });
+
+  it('asks the site search from apropos and man -k, and lists the other pages with --site', async () => {
+    const line = (topic, text) => `${`${topic} (1)`.padEnd(20)} - ${text}\n`;
+    const ls = line('ls', 'List directory contents.');
+    const grep = line('grep', 'Print lines that match patterns.');
+    state.search = (query) =>
+      query === 'show files'
+        ? {
+            body: [
+              '# Search results',
+              '',
+              '## https://www.sliccy.com/man/grep (score: 0.5)',
+              '',
+              '---',
+              'title: "grep in the browser"',
+              '---',
+              '',
+              '## Synopsis',
+              '',
+              '---',
+              '',
+              '## http://other.example/use-cases/web (score: 0.9)',
+              '',
+              '# The \u001b[31mweb\u0007 _page_',
+              '',
+              '## https://www.sliccy.com/man/ls.md (score: 0.7)',
+              '',
+              '## http://other.example/blank (score: 0.1)',
+              '',
+              'No title here.',
+              '',
+            ].join('\n'),
+          }
+        : { body: '# Search results\n\nNo results found.\n' };
+    for (const argv of [
+      ['apropos', 'show files'],
+      ['man', '-k', 'show files'],
+    ]) {
+      const result = await run(argv);
+      assert.deepEqual(result, { status: 0, stdout: ls + grep, stderr: '' }, argv.join(' '));
+    }
+    assert.ok(requests().includes('/.well-known/search?q=show%20files'));
+    const port = new URL(url).port;
+    const dir = `${cache}/.cache/slicc-man/host.slicc.internal-${port}`;
+    const listed = await run(['sh', '-c', `ls ${dir}`]);
+    const [file] = listed.stdout
+      .split('\n')
+      .filter((name) => /^search-[0-9a-f]{64}\.json$/.test(name));
+    const entry = JSON.parse(await read(`${dir}/${file}`));
+    assert.equal(entry.lastModified, MODIFIED);
+    await kernel.writeFile(`${dir}/${file}`, JSON.stringify({ ...entry, fetched: 0 }));
+    state.headers = [];
+    const site = await run(['apropos', '--site', 'show files', 'tree']);
+    assert.ok(state.log.every((hit) => !hit.path.startsWith('/.well-known/') || !hit.since));
+    simple();
+    assert.deepEqual(site, {
+      status: 0,
+      stdout: `${line('tree', 'List contents of directories in a tree-like format.')}${ls}${grep}${url}/use-cases/web - The [31mweb page\n${url}/blank\n`,
+      stderr: '',
+    });
+    const other = await run(['apropos', '--site', 'zzz']);
+    assert.deepEqual(other, { status: 16, stdout: '', stderr: 'zzz: nothing appropriate.\n' });
+    const help = await run(['apropos', '--help']);
+    assert.match(help.stdout, /\n {6}--site {12}also list/);
+    assert.match(help.stdout, /\n {6}--local {11}don't use the network/);
+    const man = await run(['man', '-k', '--local', 'tree']);
+    assert.equal(man.status, 2);
+    assert.match(man.stderr, /^man: unknown option: --local\n/);
+  });
+
+  it('joins the keywords of -a, and asks nothing for -r, -w, -e or whatis', async () => {
+    state.search = (query) =>
+      query === 'list nada'
+        ? { body: '# Search results\n\n## https://x.example/man/grep (score: 1)\n' }
+        : { body: '# Search results\n\nNo results found.\n' };
+    const and = await run(['apropos', '-a', 'list', 'nada']);
+    assert.deepEqual(and, {
+      status: 0,
+      stdout: `${'grep (1)'.padEnd(20)} - Print lines that match patterns.\n`,
+      stderr: '',
+    });
+    const none = await run(['apropos', '--and', 'zip', 'zap']);
+    assert.deepEqual(none, { status: 16, stdout: '', stderr: 'zip zap: nothing appropriate.\n' });
+    const asked = () => requests().filter((path) => path.startsWith('/.well-known/search?'));
+    assert.deepEqual(asked(), [
+      '/.well-known/search?q=list%20nada',
+      '/.well-known/search?q=zip%20zap',
+    ]);
+    state.log = [];
+    for (const argv of [
+      ['apropos', '-r', 'list nada'],
+      ['apropos', '--regex', 'list nada'],
+      ['apropos', '-w', 'list nada'],
+      ['apropos', '-e', 'list nada'],
+      ['apropos', '-s', '8', 'list nada'],
+      ['whatis', 'list nada'],
+    ]) {
+      const result = await run(argv);
+      assert.equal(result.status, 16, argv.join(' '));
+    }
+    assert.deepEqual(asked(), []);
+  });
+
+  it('stays offline with --local, reading only the cache', async () => {
+    state.search = () => ({ body: '# Search results\n\n## https://x.example/man/ls (score: 1)\n' });
+    const none = await run(['apropos', '--local', 'show files']);
+    assert.equal(none.status, 2);
+    assert.equal(none.stderr, `apropos: ${url}/sitemap.xml: offline\n`);
+    assert.deepEqual(requests(), []);
+    assert.equal((await run(['apropos', 'show files'])).status, 0);
+    state.log = [];
+    const port = new URL(url).port;
+    const dir = `${cache}/.cache/slicc-man/host.slicc.internal-${port}`;
+    const index = JSON.parse(await read(`${dir}/index.json`));
+    await kernel.writeFile(`${dir}/index.json`, JSON.stringify({ ...index, fetched: 0 }));
+    const offline = await run(['apropos', '--local', 'show files', 'list']);
+    assert.deepEqual(offline, {
+      status: 16,
+      stdout: `${'tree (1)'.padEnd(20)} - List contents of directories in a tree-like format.\n${'ls (1)'.padEnd(20)} - List directory contents.\n`,
+      stderr: 'show files: nothing appropriate.\n',
+    });
+    await kernel.writeFile(`${dir}/index.json`, 'not json');
+    const rebuilt = await run(['apropos', '--local', 'list']);
+    assert.equal(rebuilt.status, 0);
+    assert.equal(
+      rebuilt.stdout,
+      `${'tree (1)'.padEnd(20)} - List contents of directories in a tree-like format.\n${'ls (1)'.padEnd(20)} - List directory contents.\n`
+    );
+    assert.deepEqual(requests(), []);
+  });
+
+  it('says one line when the site search is down or still indexing, and keeps the exit code', async () => {
+    state.search = () => ({ status: 503, body: 'Search is still getting set up' });
+    const busy = await run(['apropos', 'show files', 'more words']);
+    assert.deepEqual(busy, {
+      status: 16,
+      stdout: '',
+      stderr:
+        'apropos: site search: HTTP 503\nshow files: nothing appropriate.\nmore words: nothing appropriate.\n',
+    });
+    state.search = () => ({ drop: true });
+    const down = await run(['apropos', 'list', 'show files']);
+    assert.equal(down.status, 16);
+    assert.equal(
+      down.stdout,
+      `${'tree (1)'.padEnd(20)} - List contents of directories in a tree-like format.\n${'ls (1)'.padEnd(20)} - List directory contents.\n`
+    );
+    assert.match(
+      down.stderr,
+      /^apropos: site search: [^\n]+\nshow files: nothing appropriate\.\n$/
+    );
+    state.search = undefined;
+    const off = await run(['apropos', 'show files']);
+    assert.deepEqual(off, { status: 16, stdout: '', stderr: 'show files: nothing appropriate.\n' });
   });
 
   it('falls back to <topic> --help for a command on PATH with no page', async () => {
