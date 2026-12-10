@@ -998,6 +998,35 @@ describe('the site search', () => {
     assert.deepEqual(searches(), []);
   });
 
+  it('ranks a page asked for twice by its best score', async () => {
+    state.search = (query) =>
+      query === 'first words'
+        ? found([['/man/ls', '0.1']])
+        : found([
+            ['/man/ls', '0.9'],
+            ['/man/grep', '0.5'],
+          ]);
+    const result = await scman(['-k', 'first words', 'second words']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `${index[1]}\n${index[3]}\n`);
+  });
+
+  it('asks the network no more after a network error, answering the rest from the cache', async () => {
+    state.search = (query) => found([[query === 'aa bb' ? '/man/ls' : '/man/grep', '1']]);
+    assert.equal((await scman(['-k', 'aa bb', 'cc dd'])).code, 0);
+    state.search = () => ({ drop: true });
+    state.log = [];
+    const later = Date.now() + 5 * 3600 * 1000;
+    const stale = await scman(['-k', 'aa bb', 'cc dd', 'ee ff'], { now: () => later });
+    assert.equal(stale.code, 16);
+    assert.equal(stale.stdout, `${index[1]}\n${index[3]}\n`);
+    assert.match(
+      stale.stderr,
+      /^scman: site search: [^\n]+; showing the copy cached [^\n]+Z\nee ff: nothing appropriate\.\n$/
+    );
+    assert.deepEqual(asked(), ['aa bb']);
+  });
+
   it('asks nothing outside section 1, nor for whatis', async () => {
     state.search = () => found([['/man/ls', '1']]);
     const section = await scman(['-k', '-s', '3', 'one two']);
