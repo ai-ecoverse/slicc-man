@@ -43,6 +43,8 @@ function reset() {
   state.cacheControl = 'max-age=14400, must-revalidate';
   state.log = [];
   state.files = {};
+  state.search = undefined;
+  state.headers = [];
   state.pages = {
     tree: { body: fixtures['tree.md'], modified: MODIFIED },
     man: { body: fixtures['man.md'], modified: MODIFIED },
@@ -86,6 +88,8 @@ before(async () => {
   reset();
   server = createServer((request, response) => {
     state.log.push({ path: request.url, since: request.headers['if-modified-since'] });
+    if (request.url.startsWith('/.well-known/search?'))
+      state.headers.push(Object.keys(request.headers));
     if (state.files[request.url] !== undefined) {
       response.writeHead(200);
       response.end(state.files[request.url]);
@@ -98,6 +102,21 @@ before(async () => {
     if (state.mode === '503') {
       response.writeHead(503);
       response.end('busy');
+      return;
+    }
+    if (request.url.startsWith('/.well-known/search?')) {
+      const query = new URL(request.url, 'http://localhost').searchParams.get('q');
+      const answer = state.search?.(query) ?? { status: 404, body: 'not found' };
+      if (answer.drop) {
+        request.socket.destroy();
+        return;
+      }
+      if (answer.hang) return;
+      response.writeHead(answer.status ?? 200, {
+        'content-type': 'text/markdown',
+        'last-modified': MODIFIED,
+      });
+      response.end(answer.body);
       return;
     }
     if (request.url === '/sitemap.xml') {
@@ -218,6 +237,25 @@ async function scman(argv, options = {}) {
   return { code, stdout: read('out'), stderr: read('err'), read };
 }
 
+const safe = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'accept',
+  'accept-language',
+  'accept-encoding',
+  'content-language',
+  'user-agent',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'sec-fetch-dest',
+]);
+const simple = () => {
+  assert.ok(state.headers.length > 0);
+  for (const names of state.headers) {
+    for (const name of names) assert.ok(safe.has(name), `search request header ${name}`);
+  }
+};
 const requests = () => state.log.map((entry) => entry.path);
 const site = () =>
   join(cache, 'slicc-man', ...(onWindows ? ['cache'] : []), `127.0.0.1-${new URL(url).port}`);
@@ -822,6 +860,180 @@ describe('-k and -f', () => {
     state.sitemap = ['/man/tree'];
     const only = await scman(['-k', '.']);
     assert.equal(only.stdout, 'tree (1)             -\n');
+  });
+});
+
+const results = (hits) =>
+  `# Search results\n\n${hits
+    .map(
+      ([path, score, content = 'Some text.\n\n## Synopsis\n\nsomething'], n) =>
+        `${n ? '---\n\n' : ''}## http://elsewhere.example${path} (score: ${score})\n\n${content}\n`
+    )
+    .join('\n')}`;
+const found = (hits) => ({ body: results(hits) });
+const empty = { body: '# Search results\n\nNo results found.\n' };
+const asked = () =>
+  requests()
+    .filter((path) => path.startsWith('/.well-known/search?'))
+    .map((path) => new URL(path, 'http://localhost').searchParams.get('q'));
+const searches = () => readdirSync(site()).filter((name) => name.startsWith('search-'));
+
+describe('the site search', () => {
+  it('asks it for a keyword of several words, keeping man pages by score after the local matches', async () => {
+    state.search = (query) =>
+      query === 'list files'
+        ? found([
+            [
+              '/man/grep',
+              '0.700',
+              '---\ndescription: x\ntitle: grep\n---\n\n## Synopsis\n\n## https',
+            ],
+            ['/use-cases/web', '0.990'],
+            ['/man/unknown', '0.980'],
+            ['/man/find.md', '0.950'],
+            ['/man/nested/page', '0.940'],
+            ['/man/.hidden', '0.930'],
+            ['/man/tr%1Bee', '0.920'],
+            ['/man/grep/', '0.500'],
+            ['/man/tree', '0.400'],
+          ])
+        : empty;
+    const result = await scman(['-k', 'list  files']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `${index[2]}\n${index[3]}\n${index[0]}\n`);
+    assert.equal(result.stderr, '');
+    assert.deepEqual(asked(), ['list files']);
+    assert.ok(requests().includes('/.well-known/search?q=list%20files'));
+    const both = await scman(['-k', 'tree-like format']);
+    assert.equal(both.code, 0);
+    assert.equal(both.stdout, `${index[0]}\n`);
+    state.search = () =>
+      found([
+        ['/man/ls', '0.2'],
+        ['/man/tree', '0.9'],
+      ]);
+    const merged = await scman(['-k', 'tree-like format', 'some words']);
+    assert.equal(merged.stdout, `${index[0]}\n${index[1]}\n`);
+  });
+
+  it('asks for a single word only when nothing matches it locally, once per query', async () => {
+    state.search = (query) => (query === 'hierarchy-ish' ? found([['/man/find', '1.000']]) : empty);
+    const local = await scman(['-k', 'tree']);
+    assert.equal(local.stdout, `${index[0]}\n`);
+    assert.deepEqual(asked(), []);
+    const result = await scman(['-k', 'hierarchy-ish', 'tree', 'nada', 'hierarchy-ish']);
+    assert.equal(result.code, 16);
+    assert.equal(result.stdout, `${index[0]}\n${index[2]}\n`);
+    assert.equal(result.stderr, 'nada: nothing appropriate.\n');
+    assert.deepEqual(asked(), ['hierarchy-ish', 'nada']);
+    state.log = [];
+    const again = await scman(['-k', 'hierarchy-ish']);
+    assert.deepEqual([again.code, again.stdout], [0, `${index[2]}\n`]);
+    assert.deepEqual(requests(), []);
+    assert.equal(searches().length, 2);
+    for (const name of searches()) assert.match(name, /^search-[0-9a-f]{64}\.json$/);
+  });
+
+  it('is silent where the search is off, and says at most one line when it fails, caching nothing', async () => {
+    const off = await scman(['-k', 'one two', 'three four']);
+    assert.deepEqual(
+      [off.code, off.stdout, off.stderr],
+      [16, '', 'one two: nothing appropriate.\nthree four: nothing appropriate.\n']
+    );
+    assert.deepEqual(asked(), ['one two']);
+    for (const [answer, line] of [
+      [{ status: 503, body: 'Search is still getting set up' }, 'scman: site search: HTTP 503\n'],
+      [{ status: 500, body: 'oops' }, 'scman: site search: HTTP 500\n'],
+      [{ body: 'not markdown' }, 'scman: site search: unreadable answer\n'],
+    ]) {
+      state.search = () => answer;
+      const result = await scman(['-k', 'one two', 'three four']);
+      assert.equal(result.code, 16);
+      assert.equal(result.stdout, '');
+      assert.equal(
+        result.stderr,
+        `${line}one two: nothing appropriate.\nthree four: nothing appropriate.\n`
+      );
+    }
+    state.log = [];
+    state.search = () => ({ drop: true });
+    const dropped = await scman(['-k', 'tree', 'one two', 'three four']);
+    assert.equal(dropped.code, 16);
+    assert.equal(dropped.stdout, `${index[0]}\n`);
+    assert.match(
+      dropped.stderr,
+      /^scman: site search: [^\n]+\none two: nothing appropriate\.\nthree four: nothing appropriate\.\n$/
+    );
+    assert.deepEqual(asked(), ['one two']);
+    state.search = () => ({ hang: true });
+    const slow = await scman(['-k', 'one two'], { timeout: 300 });
+    assert.equal(slow.stderr, 'scman: site search: timed out\none two: nothing appropriate.\n');
+    assert.deepEqual(searches(), []);
+  });
+
+  it('keeps a query in its own hashed file, and shows a stale copy when the search fails', async () => {
+    state.search = () => found([['/man/ls', '1']]);
+    const odd = '../../escape me/..\u0001';
+    const first = await scman(['-k', odd]);
+    assert.equal(first.stdout, `${index[1]}\n`);
+    assert.equal(searches().length, 1);
+    assert.ok(!existsSync(join(site(), '..', '..', 'escape me')));
+    state.search = () => ({ status: 503, body: 'busy' });
+    const later = Date.now() + 5 * 3600 * 1000;
+    const stale = await scman(['-k', odd], { now: () => later });
+    assert.equal(stale.code, 0);
+    assert.equal(stale.stdout, `${index[1]}\n`);
+    assert.match(stale.stderr, /^scman: site search: HTTP 503; showing the copy cached [^\n]+Z\n$/);
+    assert.equal(
+      JSON.parse(readFileSync(join(site(), searches()[0]), 'utf8')).lastModified,
+      MODIFIED
+    );
+    assert.ok(state.log.every((entry) => !entry.path.startsWith('/.well-known/') || !entry.since));
+    simple();
+    state.search = () => empty;
+    const fresh = await scman(['-k', odd], { now: () => later });
+    assert.deepEqual([fresh.code, fresh.stdout], [16, '']);
+    state.search = () => ({ status: 404, body: 'off' });
+    await scman(['-k', odd], { now: () => later + 5 * 3600 * 1000 });
+    assert.deepEqual(searches(), []);
+  });
+
+  it('ranks a page asked for twice by its best score', async () => {
+    state.search = (query) =>
+      query === 'first words'
+        ? found([['/man/ls', '0.1']])
+        : found([
+            ['/man/ls', '0.9'],
+            ['/man/grep', '0.5'],
+          ]);
+    const result = await scman(['-k', 'first words', 'second words']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `${index[1]}\n${index[3]}\n`);
+  });
+
+  it('asks the network no more after a network error, answering the rest from the cache', async () => {
+    state.search = (query) => found([[query === 'aa bb' ? '/man/ls' : '/man/grep', '1']]);
+    assert.equal((await scman(['-k', 'aa bb', 'cc dd'])).code, 0);
+    state.search = () => ({ drop: true });
+    state.log = [];
+    const later = Date.now() + 5 * 3600 * 1000;
+    const stale = await scman(['-k', 'aa bb', 'cc dd', 'ee ff'], { now: () => later });
+    assert.equal(stale.code, 16);
+    assert.equal(stale.stdout, `${index[1]}\n${index[3]}\n`);
+    assert.match(
+      stale.stderr,
+      /^scman: site search: [^\n]+; showing the copy cached [^\n]+Z\nee ff: nothing appropriate\.\n$/
+    );
+    assert.deepEqual(asked(), ['aa bb']);
+  });
+
+  it('asks nothing outside section 1, nor for whatis', async () => {
+    state.search = () => found([['/man/ls', '1']]);
+    const section = await scman(['-k', '-s', '3', 'one two']);
+    assert.equal(section.code, 16);
+    const whatis = await scman(['-f', 'one two']);
+    assert.equal(whatis.code, 16);
+    assert.deepEqual(asked(), []);
   });
 });
 
