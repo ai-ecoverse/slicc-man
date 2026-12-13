@@ -33,7 +33,11 @@ function reset() {
 before(async () => {
   reset();
   server = createServer((request, response) => {
-    state.log.push({ path: request.url, since: request.headers['if-modified-since'] });
+    state.log.push({
+      path: request.url,
+      since: request.headers['if-modified-since'],
+      names: Object.keys(request.headers),
+    });
     if (request.url.startsWith('/.well-known/search?'))
       state.headers.push(Object.keys(request.headers));
     if (state.mode === 'down') {
@@ -158,6 +162,12 @@ const simple = () => {
     for (const name of names) assert.ok(safe.has(name), `search request header ${name}`);
   }
 };
+const plain = () => {
+  assert.ok(state.log.length > 0);
+  for (const entry of state.log) {
+    for (const name of entry.names) assert.ok(safe.has(name), `${entry.path} header ${name}`);
+  }
+};
 const requests = () => state.log.map((entry) => entry.path);
 const read = async (path) => new TextDecoder().decode(await kernel.readFile(path));
 
@@ -212,7 +222,7 @@ describe('in SLICC', () => {
     assert.deepEqual(none, { status: 2, stdout: '', stderr: 'apropos what?\n' });
   });
 
-  it('reuses the cache in ~/.cache/slicc-man, revalidates a stale copy, and shows it offline', async () => {
+  it('reuses the cache in ~/.cache/slicc-man, refreshes a stale copy with a plain GET, and shows it offline', async () => {
     assert.equal((await run(['man', 'tree'])).status, 0);
     assert.equal((await run(['man', 'tree'])).stdout, fixtures['tree.txt']);
     assert.deepEqual(requests(), ['/man/tree.md']);
@@ -227,8 +237,15 @@ describe('in SLICC', () => {
       JSON.stringify({ ...entry, fetched: 0 })
     );
     state.log = [];
-    assert.equal((await run(['man', 'tree'])).stdout, fixtures['tree.txt']);
-    assert.deepEqual(state.log, [{ path: '/man/tree.md', since: MODIFIED }]);
+    state.pages.tree = 'A newer tree page.\n';
+    assert.match((await run(['man', 'tree'])).stdout, /\n {7}tree - A newer tree page\.\n/);
+    assert.deepEqual(requests(), ['/man/tree.md']);
+    plain();
+    assert.equal(
+      JSON.parse(await read(`${cache}/.cache/slicc-man/host.slicc.internal-${port}/page-tree.json`))
+        .body,
+      'A newer tree page.\n'
+    );
     await kernel.writeFile(
       `${cache}/.cache/slicc-man/host.slicc.internal-${port}/page-tree.json`,
       JSON.stringify({ ...entry, fetched: 0 })
@@ -249,6 +266,24 @@ describe('in SLICC', () => {
       missing.stderr,
       new RegExp(`^man: ${url.replace(/\./g, '\\.')}/man/ls\\.md: .+\\n$`)
     );
+  });
+
+  it('refreshes a stale sitemap with a plain GET and lists the topics added since', async () => {
+    const line = (topic, text) => `${`${topic} (1)`.padEnd(20)} - ${text}\n`;
+    assert.equal((await run(['whatis', 'ls'])).stdout, line('ls', 'List directory contents.'));
+    const port = new URL(url).port;
+    const dir = `${cache}/.cache/slicc-man/host.slicc.internal-${port}`;
+    for (const file of ['sitemap', 'index']) {
+      const entry = JSON.parse(await read(`${dir}/${file}.json`));
+      await kernel.writeFile(`${dir}/${file}.json`, JSON.stringify({ ...entry, fetched: 0 }));
+    }
+    state.sitemap.push('/man/cat');
+    state.pages.cat = 'Concatenate files.\n';
+    state.log = [];
+    const result = await run(['whatis', 'cat']);
+    assert.deepEqual(result, { status: 0, stdout: line('cat', 'Concatenate files.'), stderr: '' });
+    assert.deepEqual(requests(), ['/sitemap.xml', '/man/cat.md']);
+    plain();
   });
 
   it('asks the site search from apropos and man -k, and lists the other pages with --site', async () => {

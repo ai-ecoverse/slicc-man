@@ -129,6 +129,7 @@ export default async function main(ctx) {
     tty,
     columns: await columns(ctx, tty),
     fetch: (url, init) => ctx.fetch(url, init),
+    plain: true,
     now: Date.now,
     version: pkg.version,
     out: (text) => ctx.write(1, text),
