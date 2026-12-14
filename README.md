@@ -83,7 +83,7 @@ man [options] [section] topic...
 | `-h`, `--help`, `-V`, `--version` | the usage, or the version |
 | `--upgrade` | update to the latest release (see [`--upgrade`](#--upgrade)) |
 
-Options work the way man-db's do: they can be grouped (`-aw`), take their value attached (`-Pcat`) or as the next argument, and come after the topics. man-db options that can't work here, such as `-t`, `-H` or `-M`, say `not supported` and exit 2.
+Options work the way man-db's do: they can be grouped (`-Iw`), take their value attached (`-Pcat`) or as the next argument, and come after the topics. man-db options that can't work here, such as `-t`, `-H` or `-M`, say `not supported` and exit 2.
 
 In SLICC, when a topic has no page but is a command on `PATH`, `man` shows that command's `--help` instead, since many of seven's commands have no page yet.
 
@@ -133,6 +133,7 @@ On a terminal, pages are bold and underlined and go through a pager: `-P`, else 
 | `NO_COLOR` | when set and not empty, no bold or underline escapes |
 | `XDG_CACHE_HOME` | where the cache goes on macOS and Linux |
 | `SLICC_MAN_URL` | another site instead of `https://www.sliccy.com`, for mirrors and tests |
+| `SLICC_INSTALL_BASE_URL` | another place to download releases from, for the installers and `--upgrade`, for mirrors and tests |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | honoured, the way curl does, by the launcher the installer writes |
 
 ## Offline cache
