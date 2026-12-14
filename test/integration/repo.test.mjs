@@ -165,7 +165,7 @@ describe('the repository', () => {
     }
   });
 
-  it('has README.md as its spec, an AGENTS.md of at most 1,000 characters, and no other .md', () => {
+  it('has README.md, an AGENTS.md of at most 1,000 characters, and no other .md', () => {
     const docs = tracked.filter((path) => /\.md$/i.test(path)).sort();
     assert.deepEqual(docs, ['AGENTS.md', 'README.md']);
     assert.ok([...read('AGENTS.md')].length <= 1000, 'AGENTS.md is too long');
