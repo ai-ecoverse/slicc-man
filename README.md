@@ -1,5 +1,7 @@
 # slicc-man
 
+![A gentleman made of printed pages reads a book in an armchair](https://raw.githubusercontent.com/ai-ecoverse/slicc-man/main/docs/hero.webp)
+
 `man`, `apropos` and `whatis` for [SLICC](https://github.com/ai-ecoverse/slicc), and `scman` for SLICC, macOS, Linux and Windows. They show the manual pages that [www.sliccy.com/man](https://www.sliccy.com/man) already publishes, rendered as man pages in your terminal, and keep a copy so they still work offline.
 
 SLICC's shell has no man-db, groff or mandoc, and its pages live on the website as Markdown. slicc-man renders that Markdown itself, so it needs nothing on the host but Node (and inside SLICC, not even that). In SLICC you get the usual `man`, `apropos` and `whatis`; on your own machine you get `scman`, so your host's `man` is never shadowed.

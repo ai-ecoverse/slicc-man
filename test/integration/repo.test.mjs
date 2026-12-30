@@ -185,7 +185,7 @@ describe('the repository', () => {
     const hash = /^(\s*#|.*\s#\s)/;
     const slash = /^\s*(\/\/|\/\*|\*\s|\*\/)/;
     for (const path of tracked) {
-      if (path === 'LICENSE' || /\.md$/i.test(path)) continue;
+      if (path === 'LICENSE' || /\.(md|webp)$/i.test(path)) continue;
       const lines = read(path).split('\n');
       const pattern = /\.(m?js|cjs|ts|json|css)$/.test(path) ? slash : hash;
       lines.forEach((line, index) => {
